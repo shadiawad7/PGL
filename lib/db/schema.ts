@@ -17,3 +17,13 @@ export const weeklySchedule = pgTable('weekly_schedule', {
   minutes: integer('minutes').array().notNull(),
   updatedAt: timestamp('updatedAt').notNull().defaultNow(),
 })
+
+export const bookingBundle = pgTable('booking_bundle', {
+  id: text('id').primaryKey(),
+  userId: text('userId').notNull().references(() => user.id, { onDelete: 'cascade' }),
+  createdAt: timestamp('createdAt').notNull().defaultNow(),
+})
+export const bookingBundleMember = pgTable('booking_bundle_member', {
+  bookingId: text('bookingId').primaryKey().references(() => booking.id, { onDelete: 'cascade' }),
+  bundleId: text('bundleId').notNull().references(() => bookingBundle.id, { onDelete: 'cascade' }),
+})

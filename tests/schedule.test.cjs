@@ -10,6 +10,7 @@ function load(file, dependencies = {}) {
   vm.runInNewContext(code, { module, exports: module.exports, require: (id) => dependencies[id] ?? require(id), Date, Intl, URL, Response, crypto: require('node:crypto').webcrypto })
   return module.exports
 }
+const trainingFormat = load('lib/training-format.ts')
 const availability = load('lib/booking-availability.ts')
 const schedule = load('lib/schedule.ts')
 const weekly = load('lib/weekly-schedule.ts', { './schedule': schedule })
@@ -42,14 +43,15 @@ test('week navigation crosses months and years', () => {
   assert.equal(schedule.addDays('2026-12-28', 7), '2027-01-04')
 })
 
-function bookingApi({ session = { user: { id: 'client-1' } }, slot, count = 0, existing = [], lookup = true, recurring = null, overlaps = [] } = {}) {
+function bookingApi({ session = { user: { id: 'client-1' } }, slot, count = 0, existing = [], lookup = true, recurring = null, overlaps = [], slots, typeIds, bundleTable = true } = {}) {
   const calls = []
   const client = {
     query: async (sql, values) => {
       calls.push({ sql, values })
-      if (sql.startsWith('SELECT "trainingTypeId"')) return { rows: lookup ? [{ trainingTypeId: 'training-1' }] : [] }
-      if (sql.startsWith('SELECT * FROM training_type')) return { rows: [{ id: 'training-1', active: true, durationMinutes: 50, capacity: 1 }] }
-      if (sql.includes('FROM time_slot WHERE id')) return { rows: slot ? [slot] : [] }
+      if (sql.includes('to_regclass')) return { rows: [{ name: bundleTable ? 'booking_bundle' : null }] }
+      if (sql.startsWith('SELECT "trainingTypeId"')) return { rows: lookup ? [{ trainingTypeId: typeIds?.[values[0]] || 'training-1' }] : [] }
+      if (sql.startsWith('SELECT * FROM training_type')) return { rows: [{ id: 'training-1', active: true, durationMinutes: 50, capacity: 1 }, { id: 'training-2', active: true, durationMinutes: 50, capacity: 1 }] }
+      if (sql.includes('FROM time_slot WHERE id')) return { rows: slots ? (slots[values[0]] ? [slots[values[0]]] : []) : slot ? [slot] : [] }
       if (sql.startsWith('SELECT id, status FROM booking')) return { rows: existing }
       if (sql.includes('FROM booking b JOIN time_slot')) return { rows: overlaps }
       if (sql.startsWith('SELECT count')) return { rows: [{ count }] }
@@ -62,6 +64,7 @@ function bookingApi({ session = { user: { id: 'client-1' } }, slot, count = 0, e
     '@/lib/auth': { auth: { api: { getSession: async () => session } } },
     '@/lib/db': { pool: { connect: async () => client, query: client.query } },
     '@/lib/booking-availability': availability,
+    '@/lib/training-format': trainingFormat,
     '@/lib/schedule': schedule,
     '@/lib/weekly-schedule': { ...weekly, readWeeklySchedule: async () => recurring },
   }) }
@@ -116,6 +119,7 @@ function adminApi({ role = 'admin', existing = [] } = {}) {
     '@/lib/db': { db: { select: () => chain }, pool: { connect: async () => client, query: client.query } },
     '@/lib/db/schema': { user: { role: 'role', id: 'id' } },
     '@/lib/booking-availability': availability,
+    '@/lib/training-format': trainingFormat,
     '@/lib/schedule': schedule,
   }) }
 }
@@ -219,9 +223,77 @@ test('availability marks overlapping slots occupied for both weekly and date-spe
       '@/lib/schedule': schedule,
       '@/lib/weekly-schedule': { ...weekly, readWeeklySchedule: async () => recurring },
       '@/lib/booking-availability': availability,
+    '@/lib/training-format': trainingFormat,
     })
     const response = await api.GET(new Request(`http://localhost/api/bookings?date=${date}&trainingId=training-1`))
     assert.equal(response.status, 200)
     assert.deepEqual((await response.json()).slots.map(slot => slot.remaining), [0,0,0,1])
+  }
+})
+
+const bundleSlots = Object.fromEntries(Array.from({ length: 5 }, (_, i) => {
+  const id = `bundle-slot-${i}`
+  return [id, { ...futureSlot, id, startsAt: new Date(`2099-10-${20 + i}T08:00:00Z`), endsAt: new Date(`2099-10-${20 + i}T09:00:00Z`) }]
+}))
+const bundleRequest = (ids = Object.keys(bundleSlots)) => new Request('http://localhost/api/bookings', { method: 'POST', body: JSON.stringify({ timeSlotIds: ids }) })
+test('a bono creates five members under one reference and commits once', async () => {
+  const { api, calls } = bookingApi({ slots: bundleSlots })
+  const response = await api.POST(bundleRequest())
+  assert.equal(response.status, 200)
+  const result = await response.json()
+  assert.equal(result.reservations.length, 5)
+  const bundles = calls.filter(c => c.sql.startsWith('INSERT INTO booking_bundle ('))
+  assert.equal(bundles.length, 1)
+  assert.equal(bundles[0].values[1], 'client-1')
+  const members = calls.filter(c => c.sql.startsWith('INSERT INTO booking_bundle_member'))
+  assert.equal(members.length, 5)
+  assert.ok(members.every(c => c.values[1] === result.bundleId))
+  assert.equal(calls.filter(c => c.sql === 'COMMIT').length, 1)
+})
+test('bonos reject counts other than five, repeated ids and invalid ids before accessing DB', async () => {
+  for (const ids of [[], ['one'], ['a','b','c','d'], ['a','b','c','d','e','f'], ['a','b','c','d','d'], ['a','b','c','d',null]]) {
+    const { api, calls } = bookingApi()
+    assert.equal((await api.POST(bundleRequest(ids))).status, 400)
+    assert.equal(calls.length, 0)
+  }
+})
+test('a conflict in the fifth session rolls back the entire bono', async () => {
+  const slots = { ...bundleSlots, 'bundle-slot-4': { ...bundleSlots['bundle-slot-4'], status: 'hidden' } }
+  const { api, calls } = bookingApi({ slots })
+  assert.equal((await api.POST(bundleRequest())).status, 409)
+  assert.equal(calls.filter(c => c.sql.startsWith('INSERT INTO booking (')).length, 4)
+  assert.ok(calls.some(c => c.sql === 'ROLLBACK'))
+  assert.ok(!calls.some(c => c.sql === 'COMMIT'))
+})
+test('bonos cannot contain overlapping sessions or mixed formats', async () => {
+  for (const options of [
+    { slots: { ...bundleSlots, 'bundle-slot-1': { ...bundleSlots['bundle-slot-0'], id: 'bundle-slot-1' } } },
+    { slots: bundleSlots, typeIds: { 'bundle-slot-4': 'training-2' } },
+  ]) {
+    const { api, calls } = bookingApi(options)
+    assert.equal((await api.POST(bundleRequest())).status, 409)
+    assert.ok(calls.some(c => c.sql === 'ROLLBACK'))
+    assert.ok(!calls.some(c => c.sql === 'COMMIT'))
+  }
+})
+test('missing bundle tables produce a controlled response without affecting single bookings', async () => {
+  const { api, calls } = bookingApi({ bundleTable: false, slot: futureSlot })
+  assert.equal((await api.POST(bundleRequest())).status, 503)
+  assert.ok(!calls.some(c => c.sql.startsWith('INSERT')))
+  assert.equal((await api.POST(request())).status, 200)
+})
+test('retries cannot turn already confirmed sessions into a second bono', async () => {
+  const { api, calls } = bookingApi({ slots: bundleSlots, existing: [{ id: 'existing', status: 'confirmed' }] })
+  assert.equal((await api.POST(bundleRequest())).status, 409)
+  assert.ok(!calls.some(c => c.sql === 'COMMIT'))
+})
+
+test('package options are excluded regardless of session count or label casing', () => {
+  for (const name of ['Bono de 5 sesiones', 'Bono de 10 sesiones', 'BONO 10', 'Pack 5 sesiones']) {
+    assert.equal(trainingFormat.isTrainingBundle({ id: 'random-id', name }), true)
+  }
+  assert.equal(trainingFormat.isTrainingBundle({ id: 'bono-10', name: 'Diez sesiones' }), true)
+  for (const name of ['Individual', 'Small group', 'Entrenamiento en pareja']) {
+    assert.equal(trainingFormat.isTrainingBundle({ id: 'random-id', name }), false)
   }
 })
