@@ -1,3 +1,4 @@
+import { isTrainingBundle } from '@/lib/training-format'
 import { BrandLogo } from '@/components/brand-logo'
 import Link from 'next/link'
 import { headers } from 'next/headers'
@@ -10,7 +11,8 @@ import { trainingType } from '@/lib/db/schema'
 export default async function ReservePage() {
   const session = await auth.api.getSession({ headers: await headers() })
   if (!session?.user) redirect('/sign-in')
-  const options = await db.select().from(trainingType).where(eq(trainingType.active, true)).orderBy(asc(trainingType.name))
+  const catalogue = await db.select().from(trainingType).where(eq(trainingType.active, true)).orderBy(asc(trainingType.name))
+  const options = catalogue.filter((training) => !isTrainingBundle(training))
 
   return <main className="reservation-page min-h-screen">
     <header className="flex flex-wrap items-center justify-between gap-5 border-b border-white/15 px-4 py-5 sm:px-6 sm:py-6 lg:px-10">
@@ -26,10 +28,10 @@ export default async function ReservePage() {
           <div><span className="font-mono text-xs uppercase tracking-[0.16em] text-red-400">0{index + 1} / Disponible</span><h2 className="mt-8 text-3xl font-bold tracking-[-0.04em]">{option.name}</h2><p className="mt-4 text-sm leading-6 text-white/70">{option.description}</p></div>
           <div><p className="text-sm text-white/70">{option.durationMinutes} min · {option.capacity === 1 ? 'Individual' : `Hasta ${option.capacity} personas`}</p><div className="mt-5 flex items-center justify-between border-t border-white/15 pt-5"><span className="text-sm font-semibold text-red-400">Elegir horario →</span></div></div>
         </Link>)}
-        {options.length > 0 && <Link href="/reservar/bono-5" className="group flex min-h-64 flex-col justify-between gap-8 rounded-2xl border border-red-400/50 bg-black/45 p-7 backdrop-blur-md transition hover:-translate-y-1 hover:border-red-400 focus-visible:outline-2 focus-visible:outline-red-400">
-          <div><span className="font-mono text-xs uppercase tracking-widest text-red-400">Bono / 5 sesiones</span><h2 className="mt-8 text-3xl font-bold">Bono de 5 sesiones</h2><p className="mt-4 text-sm leading-6 text-white/70">Elige tu entrenamiento y las cinco fechas. Todas tus sesiones, agrupadas en una única reserva.</p></div>
-          <span className="border-t border-white/15 pt-5 text-sm font-semibold text-red-400">Elegir las cinco sesiones →</span>
-        </Link>}
+        {options.length > 0 && [5, 10].map((total) => <Link key={total} href={`/reservar/bono-${total}`} className="group flex min-h-64 flex-col justify-between gap-8 rounded-2xl border border-red-400/50 bg-black/45 p-7 backdrop-blur-md transition hover:-translate-y-1 hover:border-red-400 focus-visible:outline-2 focus-visible:outline-red-400">
+          <div><span className="font-mono text-xs uppercase tracking-widest text-red-400">Bono / {total} sesiones</span><h2 className="mt-8 text-3xl font-bold">Bono de {total} sesiones</h2><p className="mt-4 text-sm leading-6 text-white/70">Confirma desde una sesión y reserva las demás cuando quieras, dentro del mismo bono.</p></div>
+          <span className="border-t border-white/15 pt-5 text-sm font-semibold text-red-400">Empezar mi bono →</span>
+        </Link>)}
       </div>
       {options.length === 0 && <p className="mt-10 rounded-xl border border-white/20 bg-black/40 p-6">Todavía no hay entrenamientos disponibles.</p>}
     </div>

@@ -51,7 +51,8 @@ export async function POST(request: Request) {
   const body = await request.json().catch(() => null)
   const bundle = Array.isArray(body?.timeSlotIds)
   const ids: string[] = bundle ? body.timeSlotIds : [body?.timeSlotId]
-  if (!body || (bundle && (ids.length !== 5 || new Set(ids).size !== 5 || body.timeSlotId !== undefined)) || ids.some((id) => typeof id !== 'string' || !id || id.length > 300) || (body.notes !== undefined && typeof body.notes !== 'string')) return NextResponse.json({ error: bundle ? 'Selecciona cinco horarios diferentes para el bono.' : 'Reserva inválida' }, { status: 400 })
+  if (!body || (bundle && (ids.length < 1 || ids.length > 10 || new Set(ids).size !== ids.length || body.timeSlotId !== undefined)) || ids.some((id) => typeof id !== 'string' || !id || id.length > 300) || (body.notes !== undefined && typeof body.notes !== 'string')) return NextResponse.json({ error: bundle ? 'Selecciona entre uno y diez horarios diferentes para el bono.' : 'Reserva inválida' }, { status: 400 })
+  if ((body.bundleId !== undefined && (typeof body.bundleId !== 'string' || !body.bundleId || body.bundleId.length > 100)) || (body.totalSessions !== undefined && ![5, 10].includes(body.totalSessions)) || (!bundle && (body.bundleId !== undefined || body.totalSessions !== undefined))) return NextResponse.json({ error: 'Bono inválido' }, { status: 400 })
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
@@ -65,10 +66,25 @@ export async function POST(request: Request) {
     }
     // Lock every format in a consistent order: all share the same agenda.
     const { rows: types } = await client.query('SELECT * FROM training_type ORDER BY id FOR UPDATE')
-    const bundleId = bundle ? crypto.randomUUID() : null
-    if (bundleId) await client.query('INSERT INTO booking_bundle (id, "userId") VALUES ($1, $2)', [bundleId, session.user.id])
-    const confirmed: { id: string; startsAt: Date; endsAt: Date }[] = []
+    const bundleId = bundle ? body.bundleId || crypto.randomUUID() : null
+    let totalSessions = body.totalSessions || 5
+    let usedSessions = 0
     let selectedType: string | undefined
+    if (bundle) {
+      const { rows: columns } = await client.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'booking_bundle' AND table_schema = 'public' AND column_name = 'totalSessions'")
+      if (!columns.length) return await conflict('Los bonos flexibles todavía no están activados. Contacta con el centro.')
+      if (body.bundleId) {
+        const { rows: bundles } = await client.query('SELECT * FROM booking_bundle WHERE id = $1 AND "userId" = $2 FOR UPDATE', [bundleId, session.user.id])
+        if (!bundles[0]) return await conflict('Bono no disponible')
+        totalSessions = bundles[0].totalSessions
+        selectedType = bundles[0].trainingTypeId || undefined
+        const { rows: usage } = await client.query(`SELECT count(*)::int AS used FROM booking_bundle_member m JOIN booking b ON b.id = m."bookingId" WHERE m."bundleId" = $1 AND b.status <> 'cancelled'`, [bundleId])
+        usedSessions = usage[0].used
+      }
+      if (usedSessions + ids.length > totalSessions) return await conflict(`Te quedan ${Math.max(0, totalSessions - usedSessions)} sesiones por reservar en este bono.`)
+      if (!body.bundleId) await client.query('INSERT INTO booking_bundle (id, "userId", "totalSessions") VALUES ($1, $2, $3)', [bundleId, session.user.id, totalSessions])
+    }
+    const confirmed: { id: string; startsAt: Date; endsAt: Date }[] = []
     for (const requestedId of ids) {
       const virtual = parseWeeklySlotId(requestedId)
       const { rows: lookup } = await client.query('SELECT "trainingTypeId" FROM time_slot WHERE id = $1', [requestedId])
@@ -77,7 +93,7 @@ export async function POST(request: Request) {
       const type = types.find((item) => item.id === typeId)
       if (!type?.active) return await conflict('Entrenamiento no disponible')
       if (bundle && isTrainingBundle(type)) return await conflict('Elige un entrenamiento, no otro bono, para las sesiones del bono.')
-      if (bundle && selectedType && selectedType !== typeId) return await conflict('Las cinco sesiones deben ser del mismo entrenamiento.')
+      if (bundle && selectedType && selectedType !== typeId) return await conflict('Las sesiones del bono deben ser del mismo entrenamiento.')
       selectedType = typeId
       let slotId = requestedId
       if (!lookup[0] && virtual) {
@@ -97,6 +113,13 @@ export async function POST(request: Request) {
       if (weekly === null ? slot.status !== 'available' : !weekly.includes(minuteInMadrid(slot.startsAt)) || !startMinutes(type.durationMinutes).includes(minuteInMadrid(slot.startsAt))) return await conflict('Este horario ya no está publicado.')
       const { rows: previous } = await client.query('SELECT id, status FROM booking WHERE "userId" = $1 AND "timeSlotId" = $2', [session.user.id, slot.id])
       if (previous[0]?.status === 'confirmed') return await conflict('Ya tienes reservada esta hora')
+      if (previous[0] && !bundle) {
+        const { rows: tables } = await client.query("SELECT to_regclass('public.booking_bundle_member') AS name")
+        if (tables[0]?.name) {
+          const { rows: membership } = await client.query('SELECT "bundleId" FROM booking_bundle_member WHERE "bookingId" = $1', [previous[0].id])
+          if (membership.length) return await conflict('Esta sesión pertenece a un bono. Reserva desde el bono en Mi cuenta.')
+        }
+      }
       const { rows: overlapping } = await client.query<ConfirmedReservation>(`
         SELECT b."timeSlotId", b."userId", s."startsAt" AT TIME ZONE 'UTC' AS "startsAt", s."endsAt" AT TIME ZONE 'UTC' AS "endsAt"
         FROM booking b JOIN time_slot s ON s.id = b."timeSlotId"
@@ -114,8 +137,9 @@ export async function POST(request: Request) {
       if (bundleId) await client.query('INSERT INTO booking_bundle_member ("bookingId", "bundleId") VALUES ($1, $2)', [bookingId, bundleId])
       confirmed.push({ id: bookingId, startsAt: slot.startsAt, endsAt: slot.endsAt })
     }
+    if (bundleId) await client.query('UPDATE booking_bundle SET "trainingTypeId" = $1 WHERE id = $2', [selectedType, bundleId])
     await client.query('COMMIT')
-    return NextResponse.json({ ok: true, bundleId, reservations: confirmed, startsAt: confirmed[0].startsAt, endsAt: confirmed[0].endsAt })
+    return NextResponse.json({ ok: true, bundleId, remainingSessions: bundle ? totalSessions - usedSessions - confirmed.length : undefined, reservations: confirmed, startsAt: confirmed[0].startsAt, endsAt: confirmed[0].endsAt })
   } catch {
     await client.query('ROLLBACK')
     return NextResponse.json({ error: 'No se ha podido completar la reserva. Inténtalo de nuevo.' }, { status: 500 })

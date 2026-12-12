@@ -43,11 +43,14 @@ test('week navigation crosses months and years', () => {
   assert.equal(schedule.addDays('2026-12-28', 7), '2027-01-04')
 })
 
-function bookingApi({ session = { user: { id: 'client-1' } }, slot, count = 0, existing = [], lookup = true, recurring = null, overlaps = [], slots, typeIds, bundleTable = true } = {}) {
+function bookingApi({ session = { user: { id: 'client-1' } }, slot, count = 0, existing = [], lookup = true, recurring = null, overlaps = [], slots, typeIds, bundleTable = true, savedBundle, used = 0 } = {}) {
   const calls = []
   const client = {
     query: async (sql, values) => {
       calls.push({ sql, values })
+      if (sql.includes('information_schema.columns')) return { rows: [{ column_name: 'totalSessions' }] }
+      if (sql.startsWith('SELECT * FROM booking_bundle')) return { rows: savedBundle ? [savedBundle] : [] }
+      if (sql.includes('AS used FROM booking_bundle_member')) return { rows: [{ used }] }
       if (sql.includes('to_regclass')) return { rows: [{ name: bundleTable ? 'booking_bundle' : null }] }
       if (sql.startsWith('SELECT "trainingTypeId"')) return { rows: lookup ? [{ trainingTypeId: typeIds?.[values[0]] || 'training-1' }] : [] }
       if (sql.startsWith('SELECT * FROM training_type')) return { rows: [{ id: 'training-1', active: true, durationMinutes: 50, capacity: 1 }, { id: 'training-2', active: true, durationMinutes: 50, capacity: 1 }] }
@@ -250,8 +253,8 @@ test('a bono creates five members under one reference and commits once', async (
   assert.ok(members.every(c => c.values[1] === result.bundleId))
   assert.equal(calls.filter(c => c.sql === 'COMMIT').length, 1)
 })
-test('bonos reject counts other than five, repeated ids and invalid ids before accessing DB', async () => {
-  for (const ids of [[], ['one'], ['a','b','c','d'], ['a','b','c','d','e','f'], ['a','b','c','d','d'], ['a','b','c','d',null]]) {
+test('bonos reject empty selections, repeated ids and invalid ids before accessing DB', async () => {
+  for (const ids of [[], Array.from({length: 11}, (_, i) => String(i)), ['a','b','c','d','d'], ['a','b','c','d',null]]) {
     const { api, calls } = bookingApi()
     assert.equal((await api.POST(bundleRequest(ids))).status, 400)
     assert.equal(calls.length, 0)
@@ -296,4 +299,94 @@ test('package options are excluded regardless of session count or label casing',
   for (const name of ['Individual', 'Small group', 'Entrenamiento en pareja']) {
     assert.equal(trainingFormat.isTrainingBundle({ id: 'random-id', name }), false)
   }
+})
+
+const flexibleRequest = (body) => new Request('http://localhost/api/bookings', { method: 'POST', body: JSON.stringify(body) })
+test('one session registers a five or ten session bono and returns the unused balance', async () => {
+  for (const totalSessions of [5, 10]) {
+    const { api, calls } = bookingApi({ slots: bundleSlots })
+    const response = await api.POST(flexibleRequest({ totalSessions, timeSlotIds: ['bundle-slot-0'] }))
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).remainingSessions, totalSessions - 1)
+    assert.equal(calls.find(c => c.sql.startsWith('INSERT INTO booking_bundle (')).values[2], totalSessions)
+  }
+})
+test('adding sessions preserves the original bono and uses its stored allowance', async () => {
+  const { api, calls } = bookingApi({ slots: bundleSlots, savedBundle: { id: 'my-bono', totalSessions: 5, trainingTypeId: 'training-1' }, used: 3 })
+  const response = await api.POST(flexibleRequest({ bundleId: 'my-bono', totalSessions: 10, timeSlotIds: ['bundle-slot-0'] }))
+  assert.equal(response.status, 200)
+  const result = await response.json()
+  assert.equal(result.bundleId, 'my-bono')
+  assert.equal(result.remainingSessions, 1)
+  assert.ok(!calls.some(c => c.sql.startsWith('INSERT INTO booking_bundle (')))
+  assert.equal(calls.find(c => c.sql.startsWith('SELECT * FROM booking_bundle')).values[1], 'client-1')
+})
+test('exhausted or foreign bonos cannot accept a reservation', async () => {
+  for (const options of [{}, { savedBundle: { totalSessions: 5, trainingTypeId: 'training-1' }, used: 5 }]) {
+    const { api, calls } = bookingApi({ slots: bundleSlots, ...options })
+    const response = await api.POST(flexibleRequest({ bundleId: 'other', timeSlotIds: ['bundle-slot-0'] }))
+    assert.equal(response.status, 409)
+    assert.ok(!calls.some(c => c.sql === 'COMMIT'))
+    assert.ok(!calls.some(c => c.sql.startsWith('INSERT INTO booking (')))
+  }
+})
+
+function adminBundlesApi({ role = 'admin', saved = { id: 'bundle', userId: 'client', trainingTypeId: 'training', totalSessions: 10 }, used = 0, linked = 0 } = {}) {
+  const calls = []
+  const query = async (sql, values) => {
+    calls.push({ sql, values })
+    if (sql.startsWith('SELECT role')) return { rows: [{ role }] }
+    if (sql.startsWith('SELECT * FROM training_type')) return { rows: [{ id: 'training', name: 'Individual', active: true }] }
+    if (sql.startsWith('SELECT * FROM booking_bundle')) return { rows: saved ? [saved] : [] }
+    if (sql.includes('AS linked')) return { rows: [{ used, linked }] }
+    if (sql.startsWith('SELECT id FROM "user"')) return { rows: [{ id: 'client' }] }
+    return { rows: [] }
+  }
+  const api = load('app/api/admin/bundles/route.ts', {
+    'next/headers': { headers: async () => ({}) },
+    'next/server': { NextResponse: { json: (body, options) => Response.json(body, options) } },
+    '@/lib/auth': { auth: { api: { getSession: async () => ({ user: { id: 'admin' } }) } } },
+    '@/lib/db': { pool: { query, connect: async () => ({ query, release() {} }) } },
+    '@/lib/training-format': trainingFormat,
+  })
+  return { api, calls }
+}
+const adminBundleRequest = (body) => new Request('http://localhost/api/admin/bundles', { method: 'POST', body: JSON.stringify(body) })
+const validAdminBundle = { id: 'bundle', userId: 'client', trainingTypeId: 'training', totalSessions: 5 }
+test('clients cannot create, edit or delete bonos through administrative endpoints', async () => {
+  const { api, calls } = adminBundlesApi({ role: 'client' })
+  for (const method of ['POST', 'PATCH', 'DELETE']) assert.equal((await api[method](adminBundleRequest(validAdminBundle))).status, 403)
+  assert.ok(!calls.some(c => c.sql === 'BEGIN'))
+})
+test('admin can assign an empty bono to a client', async () => {
+  const { api, calls } = adminBundlesApi()
+  assert.equal((await api.POST(adminBundleRequest(validAdminBundle))).status, 200)
+  const insert = calls.find(c => c.sql.startsWith('INSERT INTO booking_bundle'))
+  assert.equal(insert.values[1], 'client')
+  assert.equal(insert.values[3], 5)
+  assert.ok(!calls.some(c => c.sql.startsWith('INSERT INTO booking (')))
+})
+test('admin cannot reduce a bono below usage or transfer booked sessions', async () => {
+  for (const [options, body] of [
+    [{ used: 6, linked: 6 }, validAdminBundle],
+    [{ used: 1, linked: 1 }, { ...validAdminBundle, userId: 'another-client' }],
+    [{ used: 0, linked: 1 }, { ...validAdminBundle, trainingTypeId: 'another-training' }],
+  ]) {
+    const { api, calls } = adminBundlesApi(options)
+    assert.equal((await api.PATCH(adminBundleRequest(body))).status, 409)
+    assert.ok(calls.some(c => c.sql === 'ROLLBACK'))
+    assert.ok(!calls.some(c => c.sql.startsWith('UPDATE booking_bundle')))
+  }
+})
+test('admin can increase allowance while preserving ownership and reservations', async () => {
+  const { api, calls } = adminBundlesApi({ used: 4, linked: 4 })
+  assert.equal((await api.PATCH(adminBundleRequest({ ...validAdminBundle, totalSessions: 10 }))).status, 200)
+  assert.ok(calls.some(c => c.sql.startsWith('UPDATE booking_bundle')))
+  assert.ok(!calls.some(c => c.sql.startsWith('UPDATE booking SET')))
+})
+test('deleting a bono preserves its booked sessions', async () => {
+  const { api, calls } = adminBundlesApi({ linked: 3, used: 3 })
+  assert.equal((await api.DELETE(adminBundleRequest({ id: 'bundle' }))).status, 200)
+  assert.ok(calls.some(c => c.sql.startsWith('DELETE FROM booking_bundle WHERE')))
+  assert.ok(!calls.some(c => c.sql.startsWith('DELETE FROM booking WHERE')))
 })

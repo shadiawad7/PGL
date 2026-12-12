@@ -16,5 +16,5 @@ export async function GET() {
     db.select({ value: sql<number>`count(*)` }).from(user).where(eq(user.role, 'client')), db.select({ value: sql<number>`count(*)` }).from(booking), db.select({ value: sql<number>`count(*)` }).from(timeSlot),
     readBookingBundles(),
   ])
-  return NextResponse.json({ bundles, bookings: bookings.map((b) => ({ ...b, time: new Intl.DateTimeFormat('es-ES', { hour: '2-digit', minute: '2-digit' }).format(b.startsAt) })), users, trainings, stats: { users: Number(userCount[0]?.value || 0), bookings: Number(bookingCount[0]?.value || 0) - bundles.reduce((sum, bundle) => sum + Math.max(0, bundle.bookingIds.length - 1), 0), sessions: Number(sessionCount[0]?.value || 0) } })
+  return NextResponse.json({ bundles, bookings: bookings.map((b) => ({ ...b, time: new Intl.DateTimeFormat('es-ES', { hour: '2-digit', minute: '2-digit' }).format(b.startsAt) })), users, trainings, stats: { users: Number(userCount[0]?.value || 0), bookings: Number(bookingCount[0]?.value || 0) - bundles.reduce((sum, bundle) => sum + (bundle.bookingIds.length - 1), 0), sessions: Number(sessionCount[0]?.value || 0) } })
 }

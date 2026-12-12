@@ -19,6 +19,8 @@ export const weeklySchedule = pgTable('weekly_schedule', {
 })
 
 export const bookingBundle = pgTable('booking_bundle', {
+  totalSessions: integer('totalSessions').notNull().default(5),
+  trainingTypeId: text('trainingTypeId').references(() => trainingType.id),
   id: text('id').primaryKey(),
   userId: text('userId').notNull().references(() => user.id, { onDelete: 'cascade' }),
   createdAt: timestamp('createdAt').notNull().defaultNow(),

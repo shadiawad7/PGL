@@ -11,12 +11,12 @@ export function TrainingCarousel({ trainings }: { trainings: Training[] }) {
   const track = useRef<HTMLDivElement>(null)
   const [edges, setEdges] = useState({ start: true, end: false })
   const cards = [
-    ...trainings.filter((item) => !(isTrainingBundle({ id: item.id, name: item.title }) && /(?:^|\D)5(?:\D|$)|\bcinco\b/i.test(`${item.id} ${item.title}`))).map((item) => ({
+    ...trainings.filter((item) => !isTrainingBundle({ id: item.id, name: item.title })).map((item) => ({
       id: item.id, title: item.title, description: item.description,
       badge: item.capacity === 1 ? '1 a 1' : `Hasta ${item.capacity}`,
       detail: `${item.durationMinutes} min`, href: `/reservar/${encodeURIComponent(item.id)}`, action: 'Ver horarios',
     })),
-    { id: 'bono-5', title: 'Bono de 5 sesiones', description: 'Elige tu entrenamiento y las cinco fechas. Todas tus sesiones, agrupadas en una única reserva.', badge: '5 sesiones', detail: 'Una reserva · Cinco sesiones', href: '/reservar/bono-5', action: 'Elegir mis sesiones' },
+    ...[5, 10].map((total) => ({ id: `bono-${total}`, title: `Bono de ${total} sesiones`, description: 'Confirma desde una sesión y reserva las demás cuando quieras, dentro del mismo bono.', badge: `${total} sesiones`, detail: 'Reserva a tu ritmo', href: `/reservar/bono-${total}`, action: 'Empezar mi bono' })),
   ]
 
   useEffect(() => {

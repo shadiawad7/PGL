@@ -31,7 +31,7 @@ function keyFor(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
-export function AvailabilityCalendar({ training, bundle = false }: { training: string; bundle?: boolean }) {
+export function AvailabilityCalendar({ training, bundle = false, totalSessions = 5, remainingSessions = totalSessions, bundleId }: { training: string; bundle?: boolean; totalSessions?: number; remainingSessions?: number; bundleId?: string }) {
   const loadRequest = useRef(0)
   const [month, setMonth] = useState(() => new Date())
   const [selected, setSelected] = useState(() => keyFor(new Date()))
@@ -79,14 +79,14 @@ export function AvailabilityCalendar({ training, bundle = false }: { training: s
   const sortedSlots = useMemo(() => [...slots].sort((a, b) => a.startsAt.localeCompare(b.startsAt)), [slots])
 
   async function reserve() {
-    if (loading || (bundle ? chosenSlots.length !== 5 || confirmedBundle : !selectedSlot)) return
+    if (loading || (bundle ? chosenSlots.length < 1 || confirmedBundle : !selectedSlot)) return
     setLoading(true)
     setMessage('')
     try {
       const response = await fetch('/api/bookings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(bundle ? { timeSlotIds: chosenSlots.map((slot) => slot.id) } : { timeSlotId: selectedSlot }),
+        body: JSON.stringify(bundle ? { timeSlotIds: chosenSlots.map((slot) => slot.id), totalSessions, bundleId } : { timeSlotId: selectedSlot }),
       })
       const data = await response.json()
       if (!response.ok) {
@@ -95,7 +95,7 @@ export function AvailabilityCalendar({ training, bundle = false }: { training: s
       }
       await loadSlots(selected)
       if (bundle) { setConfirmedBundle(data.bundleId); setChosenSlots([]) }
-      setMessage(bundle ? 'Bono confirmado: tus cinco sesiones están agrupadas en una única reserva.' : 'Reserva confirmada. Te esperamos en PGL TRAINING.')
+      setMessage(bundle ? `Reserva confirmada. Te quedan ${data.remainingSessions} sesiones por reservar en tu bono.` : 'Reserva confirmada. Te esperamos en PGL TRAINING.')
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'No se ha podido completar la reserva')
     } finally {
@@ -105,7 +105,7 @@ export function AvailabilityCalendar({ training, bundle = false }: { training: s
 
   function addSlot() {
     const slot = slots.find((item) => item.id === selectedSlot)
-    if (!slot || chosenSlots.length >= 5) return
+    if (!slot || chosenSlots.length >= remainingSessions) return
     if (chosenSlots.some((item) => item.startsAt < slot.endsAt && item.endsAt > slot.startsAt)) return
     setChosenSlots((items) => [...items, slot].sort((a, b) => a.startsAt.localeCompare(b.startsAt)))
     setSelectedSlot(null)
@@ -143,7 +143,7 @@ export function AvailabilityCalendar({ training, bundle = false }: { training: s
         <div className="min-w-0 bg-background p-3 sm:p-7">
           <p className="font-mono text-xs uppercase tracking-[0.16em] text-accent">Horarios disponibles</p>
           <h3 className="mt-2 text-xl font-bold capitalize">{selectedLabel}</h3>
-          <p className="mt-2 text-sm text-muted-foreground">{bundle ? 'Selecciona día y hora y añade cada sesión al bono. Los horarios se reservan al confirmar las cinco juntas.' : 'Horarios publicados por el centro · selecciona una hora y confirma tu reserva.'}</p>
+          <p className="mt-2 text-sm text-muted-foreground">{bundle ? 'Selecciona día y hora y añade cada sesión al bono. Puedes confirmar desde una sesión y reservar las demás más adelante.' : 'Horarios publicados por el centro · selecciona una hora y confirma tu reserva.'}</p>
           {loading && <p className="mt-6 text-sm text-muted-foreground">Consultando reservas...</p>}
           {!loading && slots.length === 0 && <p className="mt-6 border border-border p-4 text-sm text-muted-foreground">No hay horarios disponibles para este día.</p>}
           {!loading && slots.length > 0 && <>
@@ -157,18 +157,18 @@ export function AvailabilityCalendar({ training, bundle = false }: { training: s
               })}
             </div>
             <div className="mt-6"><PrivacyNotice context="booking" /></div>
-            <button type="button" disabled={!selectedSlot || loading || (bundle && (chosenSlots.length >= 5 || !!confirmedBundle))} onClick={() => bundle ? addSlot() : void reserve()} className="mt-6 w-full bg-primary px-5 py-4 text-sm font-bold text-primary-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-40">{loading ? 'Procesando...' : bundle ? 'Añadir sesión al bono' : 'Confirmar reserva'}</button>
+            <button type="button" disabled={!selectedSlot || loading || (bundle && (chosenSlots.length >= remainingSessions || !!confirmedBundle))} onClick={() => bundle ? addSlot() : void reserve()} className="mt-6 w-full bg-primary px-5 py-4 text-sm font-bold text-primary-foreground transition-opacity disabled:cursor-not-allowed disabled:opacity-40">{loading ? 'Procesando...' : bundle ? 'Añadir sesión al bono' : 'Confirmar reserva'}</button>
           </>}
           {bundle && !confirmedBundle && <div className="mt-6 rounded-xl border border-accent/40 p-4">
-            <h3 className="font-bold">Tu bono · {chosenSlots.length}/5 sesiones</h3>
-            <p className="mt-2 text-sm text-muted-foreground">Cinco sesiones del mismo entrenamiento, bajo una única referencia.</p>
+            <h3 className="font-bold">Tu bono · {chosenSlots.length} seleccionadas · {remainingSessions} disponibles</h3>
+            <p className="mt-2 text-sm text-muted-foreground">Te quedarán {remainingSessions - chosenSlots.length} sesiones por reservar después de confirmar.</p>
             <ol className="mt-4 space-y-3">{chosenSlots.map((slot, index) => <li key={slot.id} className="flex items-center justify-between gap-3 text-sm">
               <span>{index + 1}. {new Intl.DateTimeFormat('es-ES', { timeZone: 'Europe/Madrid', dateStyle: 'medium' }).format(new Date(slot.startsAt))} · {madridTime.format(new Date(slot.startsAt))}–{madridTime.format(new Date(slot.endsAt))}</span>
               <button type="button" disabled={loading} onClick={() => setChosenSlots((items) => items.filter((item) => item.id !== slot.id))} className="min-h-11 shrink-0 underline" aria-label={`Quitar sesión ${index + 1}`}>Quitar</button>
             </li>)}</ol>
-            <button type="button" disabled={chosenSlots.length !== 5 || loading} onClick={() => void reserve()} className="mt-5 w-full bg-primary px-4 py-4 font-bold text-primary-foreground disabled:opacity-40">{loading ? 'Confirmando…' : 'Confirmar bono de 5 sesiones'}</button>
+            <button type="button" disabled={chosenSlots.length < 1 || loading} onClick={() => void reserve()} className="mt-5 w-full bg-primary px-4 py-4 font-bold text-primary-foreground disabled:opacity-40">{loading ? 'Confirmando…' : `Confirmar ${chosenSlots.length} sesión(es)`}</button>
           </div>}
-          {confirmedBundle && <Link href="/mi-cuenta" className="mt-6 block rounded-xl border border-accent p-4 font-bold underline">Ver mi bono y sus cinco sesiones</Link>}
+          {confirmedBundle && <Link href="/mi-cuenta" className="mt-6 block rounded-xl border border-accent p-4 font-bold underline">Ver mi bono y las sesiones pendientes</Link>}
           {message && <p role="status" className="mt-5 border border-accent p-4 text-sm font-semibold">{message}</p>}
         </div>
       </div>
