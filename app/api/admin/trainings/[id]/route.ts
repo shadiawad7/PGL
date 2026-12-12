@@ -1,3 +1,4 @@
+import { defaultBundleTypes } from '@/lib/bundle-catalogue'
 import { headers } from 'next/headers'
 import { NextResponse } from 'next/server'
 import { eq } from 'drizzle-orm'
@@ -26,12 +27,20 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) return NextResponse.json({ error: 'Revisa la duración (15–240 min), las plazas (1–50).' }, { status: 400 })
     updates[field] = value
   }
+  if ('price' in body) {
+    if (typeof body.price !== 'number' || !Number.isInteger(body.price) || body.price < 0 || body.price > 2147483647) return NextResponse.json({ error: 'El precio debe ser un importe en euros enteros, igual o mayor que cero.' }, { status: 400 })
+    updates.price = body.price
+  }
   if ('active' in body) {
     if (typeof body.active !== 'boolean') return NextResponse.json({ error: 'Estado inválido' }, { status: 400 })
     updates.active = body.active
   }
   if (!Object.keys(updates).length) return NextResponse.json({ error: 'No hay cambios válidos' }, { status: 400 })
-  const rows = await db.update(trainingType).set(updates).where(eq(trainingType.id, (await params).id)).returning({ id: trainingType.id })
+  const id = (await params).id
+  const bundleDefault = defaultBundleTypes.find((item) => item.id === id)
+  const rows = bundleDefault
+    ? await db.insert(trainingType).values({ ...bundleDefault, ...updates, id }).onConflictDoUpdate({ target: trainingType.id, set: updates }).returning({ id: trainingType.id })
+    : await db.update(trainingType).set(updates).where(eq(trainingType.id, id)).returning({ id: trainingType.id })
   if (!rows.length) return NextResponse.json({ error: 'Entrenamiento no encontrado' }, { status: 404 })
   return NextResponse.json({ ok: true })
 }
